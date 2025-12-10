@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Background Remover — Free & Fast</title>
+  <meta name="description" content="Free browser background remover — works on phones & laptops. No API, unlimited. Clean UI." />
+  <style>
+    :root{
+      --bg:#f7fafc; --card:#ffffff; --muted:#64748b; --accent:#0b84ff; --radius:14px;
+      font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+    }
+    *{box-sizing:border-box}
+    body{
+      margin:0; background:var(--bg); color:#0f1724; display:flex; align-items:center; justify-content:center; padding:24px;
+    }
+    .wrap{width:100%; max-width:820px;}
+    header{text-align:center; margin-bottom:14px}
+    h1{margin:0; font-size:26px}
+    p.lead{margin:6px 0 0; color:var(--muted); font-size:14px}
+    .card{background:var(--card); border-radius:var(--radius); padding:18px; box-shadow:0 8px 30px rgba(15,23,36,0.06)}
+    #dropArea{
+      border:2px dashed rgba(15,23,36,0.06); border-radius:12px; padding:18px; text-align:center; cursor:pointer;
+      background:linear-gradient(180deg, rgba(255,255,255,0.6), rgba(255,255,255,0.4));
+      user-select:none;
+    }
+    #dropArea.dragover{border-color:var(--accent); background:linear-gradient(180deg, rgba(11,132,255,0.05), rgba(255,255,255,0.4))}
+    input[type="file"]{ /* mobile-safe hidden input */ opacity:0; position:absolute; width:0.1px; height:0.1px; z-index:-1; }
+    .controls{display:flex; gap:10px; margin-top:12px; flex-wrap:wrap}
+    .btn{background:var(--accent); color:white; border:0; padding:10px 14px; border-radius:10px; cursor:pointer; font-weight:600}
+    .btn.secondary{background:#374151}
+    .btn:disabled{opacity:0.55; cursor:not-allowed}
+    .row{display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-top:14px}
+    @media (max-width:780px){ .row{grid-template-columns:1fr} }
+    .panel{background:transparent; border-radius:10px; padding:12px; min-height:200px; display:flex; flex-direction:column; align-items:center; justify-content:center}
+    canvas{max-width:100%; border-radius:8px; background:#fff; box-shadow:inset 0 0 0 1px rgba(0,0,0,0.03)}
+    .meta{font-size:13px; color:var(--muted); margin-top:8px}
+    .status{margin-top:10px; color:var(--muted); font-size:14px}
+    .spinner{display:inline-block; width:16px; height:16px; border:3px solid rgba(0,0,0,0.08); border-top-color:var(--accent); border-radius:50%; animation:spin 1s linear infinite; vertical-align:middle}
+    @keyframes spin{to{transform:rotate(360deg)}}
+    .small{font-size:13px; color:var(--muted)}
+    footer.note{margin-top:12px; font-size:12px; color:var(--muted); text-align:center}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Background Remover</h1>
+      <p class="lead">Free • Unlimited • Works on phones & laptops — no API required</p>
+    </header>
+
+    <div class="card" role="main" aria-labelledby="title">
+      <label id="dropArea" for="fileInput" tabindex="0" aria-label="Upload image area">
+        <div style="font-size:15px; font-weight:600; color:#0b1220">Tap or click to upload an image</div>
+        <div class="small" style="margin-top:8px">Supported: JPG, PNG — BodyPix works best with clear people/portraits</div>
+        <input id="fileInput" type="file" accept="image/*" />
+      </label>
+
+      <div class="meta" id="fileMeta">No file selected</div>
+
+      <div class="controls">
+        <button id="removeBtn" class="btn" disabled>Remove Background</button>
+        <button id="downloadBtn" class="btn secondary" disabled>Download PNG</button>
+      </div>
+
+      <div class="row">
+        <div class="panel">
+          <div class="small">Original</div>
+          <canvas id="origCanvas" width="640" height="480"></canvas>
+        </div>
+
+        <div class="panel">
+          <div class="small">Result</div>
+          <canvas id="resCanvas" width="640" height="480"></canvas>
+        </div>
+      </div>
+
+      <div class="status" id="status">Status: <span id="statusText">Loading model...</span> <span id="spin" class="spinner" style="display:none"></span></div>
+      <footer class="note">If segmentation fails, try a smaller/clear portrait image or test on a laptop.</footer>
+    </div>
+  </div>
+
+<script>
+/* ---------- Short names ---------- */
+const $ = id => document.getElementById(id);
+const dropArea = $('dropArea'), fileInput = $('fileInput'), fileMeta = $('fileMeta');
+const removeBtn = $('removeBtn'), downloadBtn = $('downloadBtn');
+const origCanvas = $('origCanvas'), resCanvas = $('resCanvas');
+const statusText = $('statusText'), spin = $('spin');
+
+let bodypixModel = null;
+let currentImage = null;
+
+/* ---------- Utilities ---------- */
+function logStatus(text, showSpinner=false){
+  statusText.textContent = text;
+  spin.style.display = showSpinner ? 'inline-block' : 'none';
+  console.log('[BGREMOVER] ' + text);
+}
+function loadScript(src){
+  return new Promise((res, rej) => {
+    if(document.querySelector(`script[src="${src}"]`)) return res();
+    const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s);
+  });
+}
+
+/* ---------- Load light model ---------- */
+async function loadLightModel(){
+  try{
+    logStatus('Loading ML libraries...', true);
+    await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.14.0/dist/tf.min.js');
+    await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/body-pix@2.0.5/dist/body-pix.min.js');
+    logStatus('Loading lightweight model...', true);
+    bodypixModel = await bodyPix.load({
+      architecture: 'MobileNetV1',
+      outputStride: 16,
+      multiplier: 0.5,
+      quantBytes: 1
+    });
+    logStatus('Model ready — upload an image', false);
+  }catch(err){
+    console.error('Model load error', err);
+    logStatus('Model failed to load. Try desktop or check connection.', false);
+  }
+}
+
+/* ---------- Drag & drop + click handling (mobile safe) ---------- */
+dropArea.addEventListener('click', ()=> fileInput.click());
+dropArea.addEventListener('keydown', e => { if(e.key==='Enter' || e.key===' ') fileInput.click(); });
+
+['dragenter','dragover'].forEach(ev => dropArea.addEventListener(ev, e => { e.preventDefault(); dropArea.classList.add('dragover'); }));
+['dragleave','drop'].forEach(ev => dropArea.addEventListener(ev, e => { e.preventDefault(); dropArea.classList.remove('dragover'); }));
+dropArea.addEventListener('drop', e => {
+  if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
+});
+
+/* ---------- File load & preview (scaled) ---------- */
+fileInput.addEventListener('change', ()=> { if(fileInput.files && fileInput.files[0]) handleFile(fileInput.files[0]); });
+
+function handleFile(file){
+  if(!file.type.startsWith('image/')) { fileMeta.textContent = 'Please select an image file.'; return; }
+  fileMeta.textContent = `Selected: ${file.name} • ${(file.size/1024|0)} KB`;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      currentImage = img;
+      // draw scaled preview (max width 900)
+      drawToCanvasScaled(origCanvas, img, 900);
+      // clear result
+      resCanvas.width = origCanvas.width; resCanvas.height = origCanvas.height;
+      removeBtn.disabled = false; downloadBtn.disabled = true;
+      logStatus('Ready to remove background', false);
+    };
+    img.onerror = ()=> { fileMeta.textContent = 'Failed to load image'; };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+function drawToCanvasScaled(canvas, img, maxW=900){
+  const ctx = canvas.getContext('2d');
+  const scale = Math.min(1, maxW / img.naturalWidth);
+  const w = Math.round(img.naturalWidth * scale);
+  const h = Math.round(img.naturalHeight * scale);
+  canvas.width = w; canvas.height = h;
+  ctx.clearRect(0,0,w,h);
+  ctx.drawImage(img, 0, 0, w, h);
+}
+
+/* ---------- Segmentation attempts and fallback ---------- */
+async function removeBackgroundRobust(){
+  try{
+    if(!bodypixModel){ logStatus('Model not ready', false); return; }
+    if(!currentImage){ logStatus('No image selected', false); return; }
+
+    removeBtn.disabled = true; downloadBtn.disabled = true;
+    logStatus('Preparing image...', true);
+
+    // downscale to safe size for segmentation
+    const maxInput = 720;
+    const scale = Math.min(1, maxInput/currentImage.naturalWidth);
+    const work = document.createElement('canvas');
+    work.width = Math.round(currentImage.naturalWidth * scale);
+    work.height = Math.round(currentImage.naturalHeight * scale);
+    work.getContext('2d').drawImage(currentImage, 0, 0, work.width, work.height);
+
+    // update original preview to the processed size for better feedback
+    drawToCanvasScaled(origCanvas, currentImage, maxInput);
+
+    // strategies
+    const strategies = [
+      {name:'fast-low', fn: c => bodypixModel.segmentPerson(c, {internalResolution:'low', segmentationThreshold:0.6})},
+      {name:'balanced-medium', fn: c => bodypixModel.segmentPerson(c, {internalResolution:'medium', segmentationThreshold:0.6})},
+      {name:'multi-person', fn: async c => {
+        if(typeof bodypixModel.segmentMultiPerson === 'function') return await bodypixModel.segmentMultiPerson(c, {internalResolution:'medium'});
+        throw new Error('multiPerson not available');
+      }}
+    ];
+
+    let segmentation = null, used = null;
+    for(const s of strategies){
+      try{
+        logStatus(`Trying: ${s.name}...`, true);
+        segmentation = await s.fn(work);
+        // check if segmentation contains any foreground pixels
+        const sum = segmentation.data.reduce((acc, v) => acc + v, 0);
+        if(sum > 0){ used = s.name; break; }
+        else console.warn('Empty mask for', s.name);
+      }catch(e){
+        console.warn('Strategy failed', s.name, e);
+      }
+    }
+
+    if(!segmentation || !used){
+      logStatus('Segmentation failed — no foreground found. Try a clear portrait or use desktop.', false);
+      removeBtn.disabled = false;
+      return;
+    }
+
+    // compose output: mark alpha 0 where mask==0
+    const inCtx = work.getContext('2d');
+    const imgData = inCtx.getImageData(0,0,work.width,work.height);
+    const data = imgData.data;
+    const mask = segmentation.data;
+    for(let i=0, p=0; i<mask.length; i++, p+=4){
+      if(mask[i] === 0) data[p+3] = 0;
+      else data[p+3] = 255;
+    }
+
+    // draw result to visible canvas
+    resCanvas.width = work.width; resCanvas.height = work.height;
+    resCanvas.getContext('2d').putImageData(imgData, 0, 0);
+
+    logStatus(`Done (strategy: ${used}). Download ready.`, false);
+    downloadBtn.disabled = false;
+  }catch(err){
+    console.error('Unexpected error during segmentation', err);
+    logStatus('Segmentation error — check console. Try smaller image or desktop.', false);
+  } finally {
+    removeBtn.disabled = false;
+  }
+}
+
+/* ---------- Download ---------- */
+downloadBtn.addEventListener('click', ()=>{
+  if(!resCanvas) return;
+  resCanvas.toBlob(blob=>{
+    if(!blob) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'no-background.png';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }, 'image/png');
+});
+
+/* ---------- Wire remove button ---------- */
+removeBtn.addEventListener('click', removeBackgroundRobust);
+
+/* ---------- Start model on load ---------- */
+loadLightModel();
+</script>
+</body>
+</html>
